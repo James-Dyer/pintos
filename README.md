@@ -4,6 +4,25 @@ This repository provides a streamlined version of the [Pintos](http://pintos-os.
 
 Pintos is a teaching operating system for 32-bit x86. It is designed to be small but realistic enough to help students understand OS concepts in depth by running on simulators like QEMU and Bochs.
 
+## Local Workflow
+### Docker
+```bash
+cd pintos
+docker run -it --rm --name pintos \
+  --platform=linux/amd64 \
+  -v "$(pwd):/home/PKUOS/pintos" \
+  pkuflyingpig/pintos bash
+```
+
+### Build + Check
+```bash
+cd pintos/src/threads
+make clean
+make
+cd build
+make check
+```
+
 ## Project Scope
 **Important Note:** This repository has been customized for our specific course requirements. We have removed certain assignments and components from the original Pintos project to focus on the core learning objectives of our curriculum. 
 
