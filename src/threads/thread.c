@@ -24,6 +24,9 @@
    that are ready to run but not actually running. */
 static struct list ready_list;
 
+/** List of sleeping threads waiting for their wakeup tick. */
+static struct list sleep_list;
+
 /** List of all processes.  Processes are added to this list
    when they are first scheduled and removed when they exit. */
 static struct list all_list;
@@ -91,6 +94,7 @@ thread_init (void)
 
   lock_init (&tid_lock);
   list_init (&ready_list);
+  list_init (&sleep_list);
   list_init (&all_list);
 
   /* Set up a thread structure for the running thread. */
@@ -200,6 +204,7 @@ thread_create (const char *name, int priority,
 
   /* Add to run queue. */
   thread_unblock (t);
+  thread_preempt ();
 
   return tid;
 }
@@ -331,11 +336,86 @@ thread_foreach (thread_action_func *func, void *aux)
     }
 }
 
+/** Recalculates T's effective priority as the max of its base
+   priority and the priority of every thread donating to it. */
+void
+thread_update_priority (struct thread *t)
+{
+  int max = t->base_priority;
+  struct list_elem *e;
+  for (e = list_begin (&t->donors); e != list_end (&t->donors); e = list_next (e))
+    {
+      int p = list_entry (e, struct thread, donor_elem)->priority;
+      if (p > max)
+        max = p;
+    }
+  t->priority = max;
+}
+
+/** Yields to a higher-priority thread if one is ready.
+   Safe to call from both interrupt and non-interrupt contexts. */
+void
+thread_preempt (void)
+{
+  if (list_empty (&ready_list))
+    return;
+  if (list_entry (list_max (&ready_list, thread_priority_less, NULL),
+                  struct thread, elem)->priority > thread_current ()->priority)
+    {
+      if (intr_context ())
+        intr_yield_on_return ();
+      else
+        thread_yield ();
+    }
+}
+
+/** Called from timer_interrupt() each tick. Unblocks any sleeping
+   threads whose wakeup_tick has arrived. Runs with interrupts off. */
+void
+thread_wake (int64_t current_tick)
+{
+  struct list_elem *e = list_begin (&sleep_list);
+  while (e != list_end (&sleep_list))
+    {
+      struct thread *t = list_entry (e, struct thread, elem);
+      if (t->wakeup_tick <= current_tick)
+        {
+          e = list_remove (e);
+          thread_unblock (t);
+          thread_preempt ();
+        }
+      else
+        e = list_next (e);
+    }
+}
+
+/** Puts the current thread to sleep until tick WAKEUP_TICK.
+   Interrupts must be turned on when called; they are disabled
+   internally for the minimum time needed to modify shared state. */
+void
+thread_sleep (int64_t wakeup_tick)
+{
+  struct thread *cur = thread_current ();
+  enum intr_level old_level;
+
+  ASSERT (intr_get_level () == INTR_ON);
+
+  old_level = intr_disable ();
+  cur->wakeup_tick = wakeup_tick;
+  list_push_back (&sleep_list, &cur->elem);
+  thread_block ();
+  intr_set_level (old_level);
+}
+
 /** Sets the current thread's priority to NEW_PRIORITY. */
 void
-thread_set_priority (int new_priority) 
+thread_set_priority (int new_priority)
 {
-  thread_current ()->priority = new_priority;
+  struct thread *cur = thread_current ();
+  cur->base_priority = new_priority;
+  /* Effective priority is the max of base and any active donations. */
+  thread_update_priority (cur);
+  thread_preempt ();
 }
 
 /** Returns the current thread's priority. */
@@ -462,6 +542,9 @@ init_thread (struct thread *t, const char *name, int priority)
   strlcpy (t->name, name, sizeof t->name);
   t->stack = (uint8_t *) t + PGSIZE;
   t->priority = priority;
+  t->base_priority = priority;
+  list_init (&t->donors);
+  t->waiting_lock = NULL;
   t->magic = THREAD_MAGIC;
 
   old_level = intr_disable ();
@@ -482,18 +565,31 @@ alloc_frame (struct thread *t, size_t size)
   return t->stack;
 }
 
+/** Returns true if thread A has lower priority than thread B. */
+bool
+thread_priority_less (const struct list_elem *a, const struct list_elem *b,
+                      void *aux UNUSED)
+{
+  return list_entry (a, struct thread, elem)->priority
+       < list_entry (b, struct thread, elem)->priority;
+}
+
 /** Chooses and returns the next thread to be scheduled.  Should
    return a thread from the run queue, unless the run queue is
    empty.  (If the running thread can continue running, then it
    will be in the run queue.)  If the run queue is empty, return
    idle_thread. */
 static struct thread *
-next_thread_to_run (void) 
+next_thread_to_run (void)
 {
   if (list_empty (&ready_list))
     return idle_thread;
   else
-    return list_entry (list_pop_front (&ready_list), struct thread, elem);
+    {
+      struct list_elem *max = list_max (&ready_list, thread_priority_less, NULL);
+      list_remove (max);
+      return list_entry (max, struct thread, elem);
+    }
 }
 
 /** Completes a thread switch by activating the new thread's page

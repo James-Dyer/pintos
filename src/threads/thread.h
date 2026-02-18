@@ -80,6 +80,8 @@ typedef int tid_t;
    only because they are mutually exclusive: only a thread in the
    ready state is on the run queue, whereas only a thread in the
    blocked state is on a semaphore wait list. */
+struct lock;
+
 struct thread
   {
     /* Owned by thread.c. */
@@ -87,7 +89,12 @@ struct thread
     enum thread_status status;          /**< Thread state. */
     char name[16];                      /**< Name (for debugging purposes). */
     uint8_t *stack;                     /**< Saved stack pointer. */
-    int priority;                       /**< Priority. */
+    int priority;                       /**< Effective priority (max of base and donations). */
+    int base_priority;                  /**< Priority before any donation. */
+    struct list donors;                 /**< Threads donating priority to this thread. */
+    struct list_elem donor_elem;        /**< Element for a donor's thread's donors list. */
+    struct lock *waiting_lock;          /**< Lock this thread is currently blocked on. */
+    int64_t wakeup_tick;                /**< Tick at which to wake this thread (alarm clock). */
     struct list_elem allelem;           /**< List element for all threads list. */
 
     /* Shared between thread.c and synch.c. */
@@ -118,6 +125,11 @@ tid_t thread_create (const char *name, int priority, thread_func *, void *);
 
 void thread_block (void);
 void thread_unblock (struct thread *);
+void thread_sleep (int64_t wakeup_tick);
+void thread_wake (int64_t current_tick);
+void thread_preempt (void);
+void thread_update_priority (struct thread *);
+bool thread_priority_less (const struct list_elem *a, const struct list_elem *b, void *aux);
 
 struct thread *thread_current (void);
 tid_t thread_tid (void);

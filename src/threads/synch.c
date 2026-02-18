@@ -113,11 +113,15 @@ sema_up (struct semaphore *sema)
   ASSERT (sema != NULL);
 
   old_level = intr_disable ();
-  if (!list_empty (&sema->waiters)) 
-    thread_unblock (list_entry (list_pop_front (&sema->waiters),
-                                struct thread, elem));
+  if (!list_empty (&sema->waiters))
+    {
+      struct list_elem *max = list_max (&sema->waiters, thread_priority_less, NULL);
+      list_remove (max);
+      thread_unblock (list_entry (max, struct thread, elem));
+    }
   sema->value++;
   intr_set_level (old_level);
+  thread_preempt ();
 }
 
 static void sema_test_helper (void *sema_);
@@ -196,7 +200,32 @@ lock_acquire (struct lock *lock)
   ASSERT (!intr_context ());
   ASSERT (!lock_held_by_current_thread (lock));
 
+  if (lock->holder != NULL)
+    {
+      struct thread *cur = thread_current ();
+      struct thread *holder = lock->holder;
+      int depth;
+
+      /* Register as a donor on the lock holder. */
+      cur->waiting_lock = lock;
+      list_push_back (&holder->donors, &cur->donor_elem);
+
+      /* Propagate priority boost up the chain (max depth 8). */
+      for (depth = 0; depth < 8 && holder != NULL; depth++)
+        {
+          if (holder->priority >= cur->priority)
+            break;
+          holder->priority = cur->priority;
+          if (holder->waiting_lock == NULL)
+            break;
+          holder = holder->waiting_lock->holder;
+        }
+    }
+
   sema_down (&lock->semaphore);
+
+  /* We now hold the lock — clear waiting state and record ownership. */
+  thread_current ()->waiting_lock = NULL;
   lock->holder = thread_current ();
 }
 
@@ -226,10 +255,24 @@ lock_try_acquire (struct lock *lock)
    make sense to try to release a lock within an interrupt
    handler. */
 void
-lock_release (struct lock *lock) 
+lock_release (struct lock *lock)
 {
   ASSERT (lock != NULL);
   ASSERT (lock_held_by_current_thread (lock));
+
+  /* Remove all donors that were waiting on this specific lock. */
+  struct list_elem *e = list_begin (&thread_current ()->donors);
+  while (e != list_end (&thread_current ()->donors))
+    {
+      struct thread *donor = list_entry (e, struct thread, donor_elem);
+      if (donor->waiting_lock == lock)
+        e = list_remove (e);
+      else
+        e = list_next (e);
+    }
+
+  /* Recalculate our effective priority from remaining donors. */
+  thread_update_priority (thread_current ());
 
   lock->holder = NULL;
   sema_up (&lock->semaphore);
@@ -301,6 +344,21 @@ cond_wait (struct condition *cond, struct lock *lock)
   lock_acquire (lock);
 }
 
+/** Returns true if the highest-priority waiter of semaphore A
+   has lower priority than the highest-priority waiter of semaphore B. */
+static bool
+sema_elem_priority_less (const struct list_elem *a, const struct list_elem *b,
+                         void *aux UNUSED)
+{
+  const struct semaphore_elem *sa = list_entry (a, struct semaphore_elem, elem);
+  const struct semaphore_elem *sb = list_entry (b, struct semaphore_elem, elem);
+  int pa = list_entry (list_front ((struct list *) &sa->semaphore.waiters),
+                       struct thread, elem)->priority;
+  int pb = list_entry (list_front ((struct list *) &sb->semaphore.waiters),
+                       struct thread, elem)->priority;
+  return pa < pb;
+}
+
 /** If any threads are waiting on COND (protected by LOCK), then
    this function signals one of them to wake up from its wait.
    LOCK must be held before calling this function.
@@ -309,16 +367,19 @@ cond_wait (struct condition *cond, struct lock *lock)
    make sense to try to signal a condition variable within an
    interrupt handler. */
 void
-cond_signal (struct condition *cond, struct lock *lock UNUSED) 
+cond_signal (struct condition *cond, struct lock *lock UNUSED)
 {
   ASSERT (cond != NULL);
   ASSERT (lock != NULL);
   ASSERT (!intr_context ());
   ASSERT (lock_held_by_current_thread (lock));
 
-  if (!list_empty (&cond->waiters)) 
-    sema_up (&list_entry (list_pop_front (&cond->waiters),
-                          struct semaphore_elem, elem)->semaphore);
+  if (!list_empty (&cond->waiters))
+    {
+      struct list_elem *max = list_max (&cond->waiters, sema_elem_priority_less, NULL);
+      list_remove (max);
+      sema_up (&list_entry (max, struct semaphore_elem, elem)->semaphore);
+    }
 }
 
 /** Wakes up all threads, if any, waiting on COND (protected by
